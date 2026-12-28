@@ -23,20 +23,20 @@ USB ADB → loopback SSH → recovery access
 | Recovery | Recovered a config snapshot and independently cloned a Git bundle. Tested SSH and mTLS with disposable credentials in an isolated lab. This does not establish full-device recovery. |
 | Edge AI | On-demand Qwen2.5-0.5B inference with `llama.cpp`, plus a keyword-based retrieval wrapper for local notes. A live test answered which port the lab uses for HTTPS. That single answer is not an accuracy benchmark. |
 
-## Source excerpts
+## Reproduce it on your own device
 
-- [`examples/a9-log`](examples/a9-log): a single-writer log filter that summarizes repeated accept errors and rotates files at a size limit.
-- [`examples/a9-ai`](examples/a9-ai): on-demand inference wrapper with a battery-temperature check when the sensor is readable.
-- [`examples/a9-rag`](examples/a9-rag): keyword-based note retrieval with a bounded context. If no notes match, it falls back to the base model and says so on stderr.
+1. Read the [security boundaries and recovery precautions](docs/SECURITY.md).
+2. Follow the [manual reproduction guide](docs/REPRODUCE.md) for USB SSH, the hotspot lifecycle, firewall validation, mTLS, and optional Git/AI.
+3. Run `./tests/check.sh` from the repo root to verify firewall fixtures, script syntax, and a logger smoke test without a phone.
 
-The inference wrappers show the device integration and expect the original lab's runtime, paths, and model; the model and binaries are not distributed here. The logger can be tested independently with Perl:
+| Source | Purpose |
+| --- | --- |
+| [`debian/scripts/`](debian/scripts/) | Chroot launcher, SSH bootstrap, Netlink watcher, AP service manager, dashboard, mTLS/SSH templates, logging, health and on-demand AI/RAG |
+| [`network/firewall/`](network/firewall/) | IPv4/IPv6 policy sync, guard and rollback, read-only drift checks, parser preview, and tests |
+| [`docs/`](docs/) | Setup gates, local configuration requirements and security limitations |
 
-```bash
-logdir=$(mktemp -d)
-printf '%s\n' 'accept: Invalid argument' 'accept: Invalid argument' | perl examples/a9-log "$logdir/a9.log"
-cat "$logdir/a9.log"
-```
+## Public edition vs. device deployment
 
-## Scope
+The public edition includes the active core implementation through Phase 22, with safer defaults where configs differ: you select the USB device locally, battery controls are not changed, client IPs and raw drop sources are omitted from telemetry, and the Vault does not list files. The original device is not modified by this edition. This publication revalidates host tests, not a fresh end-to-end install of this exact tree. The hardware results above are from the original lab, not promises for other devices or configurations.
 
-This is a public project walkthrough and a selection of scripts, not a device image or deployment guide. It intentionally excludes the private repository history, raw logs and screenshots, device registrations, firmware, backup archives, Vault contents, notes, and credentials. Temporary `EINVAL` still occurred in the last measured comparison. The recovery drill used disposable keys; migration of the production CA was deferred.
+The repository does not distribute private deployment history, registry contents, raw logs, firmware, model binaries, model weights, backups, Vault files, RAG notes, or credentials. Temporary `EINVAL` still occurred in the last measured run. The recovery drill used disposable keys; migration of the production CA was deferred. This is a local lab, not a production Internet-facing gateway.

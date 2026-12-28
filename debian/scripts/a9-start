@@ -1,0 +1,11 @@
+#!/system/bin/sh
+set -eu
+export PATH=/system/bin:/system/xbin
+D=/data/local/a9-debian
+n=0
+until [ "$(getprop sys.boot_completed)" = 1 ]; do
+  n=$((n+1)); [ $n -lt 120 ] || exit 1; sleep 3
+done
+if ! "$D" /usr/bin/ss -Hltn | grep -q '127.0.0.1:2222 '; then
+  "$D" /bin/sh -ec 'mkdir -p /run/sshd; /usr/sbin/sshd -t; /usr/sbin/sshd -E /var/log/a9-ssh.log'
+fi

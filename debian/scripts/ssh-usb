@@ -1,0 +1,3 @@
+#!/bin/bash
+set -euo pipefail
+exec ssh -F /dev/null -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/a9_known_hosts" -i "$HOME/.ssh/a9_debian" -p 2222 tee@127.0.0.1 "$@"

@@ -1,0 +1,68 @@
+#!/system/bin/sh
+set -eu
+export PATH=/system/bin:/system/xbin
+umask 077
+D=/data/local/a9-fw
+B=/data/adb/magisk/busybox
+[ "$(id -u)" = 0 ] && [ "$(getprop ro.product.model)" = SM-A920F ] || exit 1
+cd "$D"
+now(){ cut -d. -f1 /proc/uptime; }
+boot=$(cat /proc/sys/kernel/random/boot_id)
+if [ "$1" = worker ]; then
+ id=$2
+ [ "$(cat "$id/boot")" = "$boot" ] || exit 1
+ echo $$ >"$id/pid"
+ while [ "$(cat pending 2>/dev/null || :)" = "$id" ]; do
+   if [ "$(now)" -ge "$(cat "$id/deadline")" ]; then
+     if sh "$D/guard" expire "$id"; then exit 0; fi
+     sleep 3
+   else sleep 1; fi
+ done
+ exit 0
+fi
+[ "$1" = locked ] || exec "$B" flock -x "$D/lock" /system/bin/sh "$D/guard" locked "$@"
+shift
+case "$1" in
+ arm)
+  [ ! -e pending ] || exit 2
+  case "$2" in 15|30|120) ;; *) exit 2;; esac
+  id=$(cat /proc/sys/kernel/random/uuid); mkdir "$id"
+  for t in iptables ip6tables; do
+   $t -w 3 -S >"$id/$t.before"
+   if grep -q A9LAB_IN "$id/$t.before"; then exit 3; fi
+   $t-save >"$id/$t.save"
+   test -s "$id/$t.save"
+  done
+  echo "$boot" >"$id/boot"
+  echo $(( $(now) + $2 )) >"$id/deadline"
+  echo "$id" >pending
+  nohup setsid /system/bin/sh "$D/guard" worker "$id" 3>&- </dev/null >"$id/worker.log" 2>&1 &
+  sleep 1
+  kill -0 "$(cat "$id/pid")"
+  echo "$id";;
+ status|confirm|expire|rollback|rehearse)
+  id=$(cat pending); [ "$id" = "$2" ] && [ "$(cat "$id/boot")" = "$boot" ] || exit 4
+  left=$(( $(cat "$id/deadline") - $(now) ))
+  case "$1" in
+   status|confirm|rehearse)
+    [ "$left" -gt 0 ] && kill -0 "$(cat "$id/pid")" || exit 5
+    if [ "$1" = confirm ]; then mv pending "$id/confirmed"; echo confirmed
+    elif [ "$1" = rehearse ]; then
+     [ "$left" -gt 6 ] || exit 5
+     for t in iptables ip6tables; do
+      $t -w 3 -N A9LAB_IN
+      $t -w 3 -A A9LAB_IN -j RETURN
+      for p in 2222 8080; do $t -w 3 -I INPUT 1 -i swlan0 -p tcp --dport "$p" -j A9LAB_IN; done
+     done
+    else echo "armed remaining=$left"; fi;;
+   expire|rollback)
+    [ "$1" = rollback ] || [ "$left" -le 0 ] || exit 6
+    sh "$D/rollback.sh"
+    for t in iptables ip6tables; do
+     $t -w 3 -S >"$id/$t.after"
+     if grep -q A9LAB_IN "$id/$t.after"; then exit 7; fi
+    done
+    mv pending "$id/rolled-back"; echo rolled-back;;
+  esac;;
+ *) exit 2;;
+esac

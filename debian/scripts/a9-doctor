@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# a9-doctor: Read-only one-command health check for A9-Server (Arch Linux host).
+# Never modifies configuration or exposes private keys / MAC addresses.
+set -euo pipefail
+: "${ANDROID_SERIAL:?Select the USB lab device first}"
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT_DIR"
+
+failures=0
+ok()   { printf "[PASS] %s\n" "$1"; }
+warn() { printf "[WARN] %s\n" "$1"; }
+fail() { failures=1; printf "[FAIL] %s\n" "$1"; }
+
+echo "=== A9-Server Doctor ($(date '+%Y-%m-%d %H:%M:%S %Z')) ==="
+
+# 1. ADB Device
+if [[ $(adb shell getprop ro.product.model | tr -d '\r') == SM-A920F ]]; then
+  ok "ADB connected: SM-A920F"
+else
+  fail "ADB SM-A920F not found"
+  exit 1
+fi
+
+# 2. USB SSH Recovery
+if adb forward --list | grep -q 'tcp:2222 tcp:2222'; then
+  if [[ "$(bash debian/scripts/ssh-usb id -un 2>/dev/null || :)" == "tee" ]]; then
+    ok "USB SSH recovery: tee"
+  else
+    fail "USB SSH login failed"
+  fi
+else
+  warn "USB forward tcp:2222 not set (run: adb forward --no-rebind tcp:2222 tcp:2222)"
+fi
+
+# 3. Firewall Drift Check
+if fw_out=$(python3 network/firewall/check-stateful.py --samples 1 2>&1); then
+  ok "Firewall drift: $fw_out"
+else
+  fail "Firewall drift: $fw_out"
+fi
+
+# 4. Hotspot SSH + mTLS Dashboard + Thermal/Battery
+if ip -4 route get 192.168.43.1 2>/dev/null | grep -Eq '^192\.168\.43\.1 dev [^ ]+ .*src 192\.168\.43\.'; then
+  if [[ "$(bash debian/scripts/ssh-hotspot id -un 2>/dev/null || :)" == "tee" ]]; then
+    ok "Hotspot SSH: tee"
+  else
+    fail "Hotspot SSH failed"
+  fi
+
+  if status_json=$(curl --noproxy '*' -fsS -m 5 \
+      --cacert "$HOME/.config/a9/a9-ca.crt" \
+      --cert "$HOME/.config/a9/a9-notebook.crt" \
+      --key "$HOME/.config/a9/a9-notebook.key" \
+      https://192.168.43.1:8080/status.json 2>/dev/null); then
+    summary=$(python3 -c '
+import json, sys
+d = json.loads(sys.stdin.read())
+b, t, m, dk, fw = d.get("battery", {}), d.get("thermal", {}), d.get("mem_mb", {}), d.get("disk_gb", {}), d.get("firewall", {})
+print("RAM {}/{}MB | Disk {}/{}GB ({}%) | Bat {}% {} (store={}, slate={}) | Temp bat={}C cpu={}C ({}) | Drops v4={} v6={}".format(
+    m.get("available"), m.get("total"), dk.get("used"), dk.get("total"), dk.get("pct"),
+    b.get("pct"), b.get("status"), b.get("store_mode"), b.get("slate_mode"),
+    t.get("battery_c"), t.get("cpu_max_c"), t.get("state"),
+    fw.get("ipv4_drop_pkts"), fw.get("ipv6_drop_pkts")))
+' <<<"$status_json")
+    ok "mTLS Dashboard: $summary"
+  else
+    fail "mTLS Dashboard /status.json unreachable"
+  fi
+else
+  warn "Hotspot not connected on this host (skipping Hotspot SSH & mTLS check)"
+fi
+
+# 5. Certificate Expiry Check (warn if < 30 days)
+check_cert_days() {
+  local label="$1" pem="$2"
+  local end_date end_epoch now_epoch days
+  end_date=$(openssl x509 -noout -enddate <<<"$pem" | cut -d= -f2)
+  end_epoch=$(date -d "$end_date" +%s)
+  now_epoch=$(date +%s)
+  days=$(( (end_epoch - now_epoch) / 86400 ))
+  if (( days < 30 )); then
+    warn "Cert $label expires in ${days}d ($end_date)"
+  else
+    ok "Cert $label valid for ${days}d"
+  fi
+}
+
+[[ -r "$HOME/.config/a9/a9-ca.crt" ]] && check_cert_days "CA" "$(cat "$HOME/.config/a9/a9-ca.crt")"
+[[ -r "$HOME/.config/a9/a9-notebook.crt" ]] && check_cert_days "Notebook(mTLS)" "$(cat "$HOME/.config/a9/a9-notebook.crt")"
+if srv_pem=$(adb shell "su -c 'cat /data/local/debian/etc/a9/pki/a9-server.crt'" 2>/dev/null); then
+  check_cert_days "Server(TLS)" "$srv_pem"
+fi
+
+# 6. Log Size & tmpfs Check on A9
+a9_info=$(adb shell "su -c 'w=\$(wc -c </data/local/a9-watch.log 2>/dev/null || echo 0); m=\$(mount | grep -c \"/data/local/debian/var/www/a9/live\" || true); echo \"watch_log_bytes=\$w tmpfs_mounted=\$m\"'" 2>/dev/null | tr -d '\r')
+ok "A9 Storage/Health: $a9_info"
+exit "$failures"

@@ -1,0 +1,142 @@
+#!/system/bin/sh
+# Lightweight atomic JSON status generator, read-only thermal telemetry and bounded logs.
+# Runs on Android root; writes to tmpfs when mounted; never exposes MAC/keys.
+set -eu
+export PATH=/system/bin:/system/xbin
+
+LIVE_DIR=/data/local/debian/var/www/a9/live
+[ -d "$LIVE_DIR" ] && [ ! -L "$LIVE_DIR" ] || exit 1
+mountpoint -q "$LIVE_DIR" || exit 1
+OUT="$LIVE_DIR/status.json"
+TMP="${OUT}.tmp"
+
+# Bounded log cap for a9-watch.log (>2 MiB -> keep last 200 lines in-place)
+WLOG=/data/local/a9-watch.log
+if [ -f "$WLOG" ]; then
+  wsize=$(wc -c <"$WLOG" 2>/dev/null || echo 0)
+  if [ "$wsize" -gt 2097152 ]; then
+    tail -n 200 "$WLOG" >"${WLOG}.trim" 2>/dev/null && cat "${WLOG}.trim" >"$WLOG" && rm -f "${WLOG}.trim" || :
+  fi
+fi
+
+ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+uptime_s=$(cut -d. -f1 /proc/uptime)
+read -r l1 l5 l15 _ </proc/loadavg
+cores=$(nproc 2>/dev/null || echo 6)
+
+mem_total=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)
+mem_avail=$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo)
+swap_total=$(awk '/^SwapTotal:/{print int($2/1024)}' /proc/meminfo)
+swap_free=$(awk '/^SwapFree:/{print int($2/1024)}' /proc/meminfo)
+swap_used=$((swap_total - swap_free))
+
+disk_line=$(df -k /data | tail -n 1)
+disk_total=$(echo "$disk_line" | awk '{print int($2/1048576)}')
+disk_used=$(echo "$disk_line" | awk '{print int($3/1048576)}')
+disk_pct=$(echo "$disk_line" | awk '{gsub(/%/,"",$5); print $5}')
+
+bat_cap=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null || echo 0)
+bat_raw=$(cat /sys/class/power_supply/battery/temp 2>/dev/null || echo 0)
+bat_status=$(cat /sys/class/power_supply/battery/status 2>/dev/null || echo Unknown)
+store_mode=$(cat /sys/class/power_supply/battery/store_mode 2>/dev/null || echo 0)
+slate_mode=$(cat /sys/class/power_supply/battery/batt_slate_mode 2>/dev/null || echo 0)
+
+bat_temp=$(awk -v t="$bat_raw" 'BEGIN{printf "%.1f", t/10}')
+thermal_state=normal
+[ "$bat_raw" -ge 380 ] && thermal_state=warm
+[ "$bat_raw" -ge 430 ] && thermal_state=critical
+
+chg_temp=0
+pmic_temp=0
+cpu_max=0
+for z in /sys/class/thermal/thermal_zone*; do
+  [ -r "$z/type" ] && [ -r "$z/temp" ] || continue
+  t=$(cat "$z/type" 2>/dev/null || :)
+  v=$(cat "$z/temp" 2>/dev/null || :)
+  case "$v" in ''|*[!0-9-]*) continue;; esac
+  case "$t" in
+    chg_therm) chg_temp=$v ;;
+    pm660_tz) pmic_temp=$(awk -v x="$v" 'BEGIN{printf "%.1f", x/1000}') ;;
+    tsens_tz_sensor*)
+      if [ "$v" -gt "$cpu_max" ]; then cpu_max=$v; fi ;;
+  esac
+done
+cpu_temp=$(awk -v x="$cpu_max" 'BEGIN{printf "%.1f", x/10}')
+
+sshd_up=false
+nginx_up=false
+if ss -lnt 2>/dev/null | grep -q '192\.168\.43\.1:2222 '; then sshd_up=true; fi
+if ss -lnt 2>/dev/null | grep -q '192\.168\.43\.1:8080 '; then nginx_up=true; fi
+
+fw4_allow=$(iptables -w 3 -vnL A9LAB_IN 2>/dev/null | awk '$3=="RETURN"{s+=$1} END{print s+0}')
+fw4_drop=$(iptables -w 3 -vnL A9LAB_IN 2>/dev/null | awk '$3=="DROP"{s+=$1} END{print s+0}')
+fw6_drop=$(ip6tables -w 3 -vnL A9LAB_IN 2>/dev/null | awk '$3=="DROP"{s+=$1} END{print s+0}')
+
+# Edge AI: Rolling Z-Score + Drop-Burst Anomaly Detector in tmpfs (0 flash wear)
+HIST="${LIVE_DIR}/telemetry.tsv"
+PREV_DROP_FILE="${LIVE_DIR}/prev_drop"
+total_drops=$((fw4_drop + fw6_drop))
+prev_drops=$(cat "$PREV_DROP_FILE" 2>/dev/null || echo "$total_drops")
+drop_delta=$((total_drops - prev_drops))
+[ "$drop_delta" -lt 0 ] && drop_delta=0
+echo "$total_drops" >"$PREV_DROP_FILE"
+
+mem_used=$((mem_total - mem_avail))
+if [ -d "$LIVE_DIR" ]; then
+  printf '%s\t%s\t%s\t%s\n' "$bat_temp" "$cpu_temp" "$mem_used" "$drop_delta" >>"$HIST"
+  tail -n 30 "$HIST" >"${HIST}.tmp" && mv "${HIST}.tmp" "$HIST"
+fi
+
+ai_eval=$(awk '
+{
+  n++; b[n]=$1; c[n]=$2; m[n]=$3; d[n]=$4;
+}
+END {
+  if (n < 5) {
+    sc = (d[n] > 0) ? 45 : 0;
+    st = (sc >= 40) ? "elevated" : "normal";
+    rs = (d[n] > 0) ? "drop_burst" : "warming_up";
+    printf "%d %s %d %s", sc, st, n, rs;
+    exit;
+  }
+  # Baseline from previous samples (1..n-1)
+  k = n - 1;
+  sb=scpu=sm=0;
+  for (i=1; i<=k; i++) { sb+=b[i]; scpu+=c[i]; sm+=m[i]; }
+  mb=sb/k; mcpu=scpu/k; mm=sm/k;
+  vb=vcpu=vm=0;
+  for (i=1; i<=k; i++) {
+    vb+=(b[i]-mb)^2; vcpu+=(c[i]-mcpu)^2; vm+=(m[i]-mm)^2;
+  }
+  sdb=sqrt(vb/k); if (sdb < 0.5) sdb=0.5;
+  sdcpu=sqrt(vcpu/k); if (sdcpu < 1.5) sdcpu=1.5;
+  sdm=sqrt(vm/k); if (sdm < 64) sdm=64;
+
+  zb = (b[n] - mb) / sdb; if (zb < 0) zb = 0;
+  zcpu = (c[n] - mcpu) / sdcpu; if (zcpu < 0) zcpu = 0;
+  zm = (m[n] - mm) / sdm; if (zm < 0) zm = 0;
+
+  score = int(zb*12 + zcpu*8 + zm*10 + d[n]*25);
+  if (score > 100) score = 100;
+
+  reason = "normal";
+  if (d[n] >= 1) reason = "drop_burst";
+  else if (zb >= 2.5) reason = "thermal_spike";
+  else if (zcpu >= 2.5) reason = "cpu_temp_spike";
+  else if (zm >= 2.5) reason = "mem_spike";
+
+  state = "normal";
+  if (score >= 70) state = "anomaly";
+  else if (score >= 35) state = "elevated";
+
+  printf "%d %s %d %s", score, state, n, reason;
+}' "$HIST" 2>/dev/null || echo "0 normal 0 init")
+read -r ai_score ai_state ai_samples ai_reason <<EOF
+$ai_eval
+EOF
+
+cat >"$TMP" <<EOF
+{"timestamp":"${ts}","model":"SM-A920F","uptime_sec":${uptime_s},"cores":${cores},"load":[${l1},${l5},${l15}],"mem_mb":{"total":${mem_total},"available":${mem_avail},"swap_total":${swap_total},"swap_used":${swap_used}},"disk_gb":{"total":${disk_total},"used":${disk_used},"pct":${disk_pct}},"battery":{"pct":${bat_cap},"temp_c":${bat_temp},"status":"${bat_status}","store_mode":${store_mode},"slate_mode":${slate_mode}},"thermal":{"state":"${thermal_state}","battery_c":${bat_temp},"charger_c":${chg_temp},"pmic_c":${pmic_temp},"cpu_max_c":${cpu_temp}},"edge_ai":{"score":${ai_score},"state":"${ai_state}","samples":${ai_samples},"reason":"${ai_reason}","drop_delta":${drop_delta}},"services":{"sshd_ap":${sshd_up},"nginx_https":${nginx_up}},"firewall":{"ipv4_return_pkts":${fw4_allow},"ipv4_drop_pkts":${fw4_drop},"ipv6_drop_pkts":${fw6_drop}},"clients":[],"recent_drops":[]}
+EOF
+chmod 644 "$TMP"
+mv "$TMP" "$OUT"

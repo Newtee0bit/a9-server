@@ -12,12 +12,14 @@ if [[ $# -lt 1 ]]; then
   exit 2
 fi
 
-if [[ -r /sys/class/power_supply/battery/temp ]]; then
-  t=$(cat /sys/class/power_supply/battery/temp)
-  if [[ "$t" =~ ^[0-9]+$ ]] && (( t >= MAX_TEMP_DECI )); then
-    echo "Thermal guard: battery temp is $((t/10)).$((t%10))C (>= 38.0C). Refusing to run LLM." >&2
-    exit 3
-  fi
+t=$(cat /sys/class/power_supply/battery/temp 2>/dev/null || :)
+if [[ ! "$t" =~ ^[0-9]{2,3}$ ]]; then
+  echo 'Battery temperature unavailable; refusing to run LLM.' >&2
+  exit 3
+fi
+if (( 10#$t >= MAX_TEMP_DECI )); then
+  echo 'Battery temperature reached the inference limit; refusing to run LLM.' >&2
+  exit 3
 fi
 
 prompt="$*"

@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>A9-Server Dashboard</title>
+<style>
+  :root{--bg:#0d1117;--card:#161b22;--bd:#30363d;--tx:#e6edf3;--mut:#8b949e;--ok:#3fb950;--warn:#d29922;--bad:#f85149;--acc:#58a6ff}
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--tx);padding:20px;max-width:960px;margin:0 auto;line-height:1.5}
+  header{display:flex;justify-content:space-between;align-items:center;margin-bottom:20px;border-bottom:1px solid var(--bd);padding-bottom:12px}
+  h1{font-size:1.3rem;color:var(--acc)}
+  .badge{font-size:.8rem;padding:3px 10px;border-radius:12px;background:#1f2937;border:1px solid var(--bd);color:var(--ok)}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px}
+  .card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:16px}
+  .card h2{font-size:.85rem;text-transform:uppercase;letter-spacing:.05em;color:var(--mut);margin-bottom:10px}
+  .big{font-size:1.6rem;font-weight:700;margin-bottom:6px}
+  .row{display:flex;justify-content:space-between;font-size:.9rem;padding:3px 0;border-bottom:1px solid #21262d}
+  .row:last-child{border-bottom:none}
+  .bar{height:8px;background:#21262d;border-radius:4px;overflow:hidden;margin:8px 0}
+  .fill{height:100%;background:var(--acc);transition:width .3s}
+  .ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.mut{color:var(--mut)}
+  footer{margin-top:18px;font-size:.8rem;color:var(--mut);text-align:right}
+</style>
+</head>
+<body>
+<header>
+  <h1>A9-Server Dashboard</h1>
+  <div><a href="/files/" class="badge" style="text-decoration:none;color:var(--acc);margin-right:8px">Private Files</a><span id="hdr-status" class="badge">mTLS HTTPS</span></div>
+</header>
+<div class="grid">
+  <div class="card">
+    <h2>System</h2>
+    <div class="big" id="uptime">--</div>
+    <div class="row"><span class="mut">Model</span><span id="model">SM-A920F</span></div>
+    <div class="row"><span class="mut">CPU Cores</span><span id="cores">--</span></div>
+    <div class="row"><span class="mut">Load Avg</span><span id="load">--</span></div>
+  </div>
+  <div class="card">
+    <h2>Memory (RAM)</h2>
+    <div class="big" id="mem-avail">--</div>
+    <div class="bar"><div class="fill" id="mem-bar" style="width:0%"></div></div>
+    <div class="row"><span class="mut">Total RAM</span><span id="mem-total">--</span></div>
+    <div class="row"><span class="mut">Swap Used</span><span id="swap">--</span></div>
+  </div>
+  <div class="card">
+    <h2>Thermal &amp; Battery Guard</h2>
+    <div class="big" id="bat">--</div>
+    <div class="row"><span class="mut">Thermal State</span><span id="t-state">--</span></div>
+    <div class="row"><span class="mut">Battery / Charger</span><span id="t-bat">--</span></div>
+    <div class="row"><span class="mut">PMIC / CPU Max</span><span id="t-cpu">--</span></div>
+    <div class="row"><span class="mut">Charge Limit / Cut-off</span><span id="t-guard">--</span></div>
+    <div class="row"><span class="mut">Disk /data</span><span id="disk">--</span></div>
+  </div>
+  <div class="card">
+    <h2>Services &amp; Firewall</h2>
+    <div class="row"><span class="mut">Hotspot SSH (2222)</span><span id="svc-ssh">--</span></div>
+    <div class="row"><span class="mut">HTTPS Web (8080)</span><span id="svc-web">--</span></div>
+    <div class="row"><span class="mut">IPv4 Allowed Pkts</span><span id="fw4-ok">--</span></div>
+    <div class="row"><span class="mut">IPv4 / IPv6 Dropped</span><span id="fw-drop">--</span></div>
+  </div>
+  <div class="card">
+    <h2>Edge AI Anomaly Monitor</h2>
+    <div class="big" id="ai-score">--</div>
+    <div class="bar"><div class="fill" id="ai-bar" style="width:0%"></div></div>
+    <div class="row"><span class="mut">AI State</span><span id="ai-state">--</span></div>
+    <div class="row"><span class="mut">Signal / Reason</span><span id="ai-reason">--</span></div>
+    <div class="row"><span class="mut">Window Samples</span><span id="ai-samples">--</span></div>
+  </div>
+  <div class="card">
+    <h2>Active Hotspot Clients</h2>
+    <div id="clients" class="mut">Loading...</div>
+  </div>
+  <div class="card">
+    <h2>Recent Blocked Traffic</h2>
+    <div id="drops" class="mut">None</div>
+  </div>
+</div>
+<footer>Last update: <span id="ts">--</span> (tmpfs RAM · auto-refresh 5s)</footer>
+<script>
+const $=id=>document.getElementById(id);
+function badge(id, cls, text){
+  const s=document.createElement('span');s.className=cls;s.textContent=text;$(id).replaceChildren(s);
+}
+function rows(id, values, columns, empty){
+  const el=$(id);el.replaceChildren();
+  if(!values.length){el.textContent=empty;return;}
+  for(const item of values){const row=document.createElement('div');row.className='row';
+    for(const column of columns){const cell=document.createElement('span');cell.textContent=column(item);row.append(cell);}
+    el.append(row);
+  }
+}
+const fmtUp=s=>{const h=Math.floor(s/3600),m=Math.floor((s%3600)/60);return `${h}h ${m}m ${s%60}s`;};
+async function load(){
+  try{
+    const r=await fetch('/status.json',{cache:'no-store'});
+    if(!r.ok)throw new Error(r.status);
+    const d=await r.json();
+    $('uptime').textContent=fmtUp(d.uptime_sec);
+    $('model').textContent=d.model;
+    $('cores').textContent=d.cores;
+    $('load').textContent=d.load.join(' / ');
+    const used=d.mem_mb.total-d.mem_mb.available;
+    const pct=Math.round((used/d.mem_mb.total)*100);
+    $('mem-avail').textContent=`${(d.mem_mb.available/1024).toFixed(2)} GB free`;
+    $('mem-bar').style.width=`${pct}%`;
+    $('mem-total').textContent=`${(d.mem_mb.total/1024).toFixed(2)} GB (${pct}% used)`;
+    $('swap').textContent=`${d.mem_mb.swap_used} / ${d.mem_mb.swap_total} MB`;
+    $('bat').textContent=`${d.battery.pct}% (${d.battery.status})`;
+    const th=d.thermal||{};
+    const cls=th.state==='critical'?'bad':(th.state==='warm'?'warn':'ok');
+    badge('t-state',cls,String(th.state||'normal').toUpperCase());
+    $('t-bat').textContent=`${th.battery_c??d.battery.temp_c} °C / ${th.charger_c??'--'} °C`;
+    $('t-cpu').textContent=`${th.pmic_c??'--'} °C / ${th.cpu_max_c??'--'} °C`;
+    $('t-guard').textContent=`${d.battery.store_mode?'ON':'OFF'} / ${d.battery.slate_mode?'CUT':'NORMAL'}`;
+    $('disk').textContent=`${d.disk_gb.used} / ${d.disk_gb.total} GB (${d.disk_gb.pct}%)`;
+    $('svc-ssh').innerHTML=d.services.sshd_ap?'<span class="ok">UP</span>':'<span class="bad">DOWN</span>';
+    $('svc-web').innerHTML=d.services.nginx_https?'<span class="ok">UP</span>':'<span class="bad">DOWN</span>';
+    $('fw4-ok').textContent=d.firewall.ipv4_return_pkts;
+    $('fw-drop').textContent=`${d.firewall.ipv4_drop_pkts} / ${d.firewall.ipv6_drop_pkts}`;
+    const ai=d.edge_ai||{};
+    const acls=ai.state==='anomaly'?'bad':(ai.state==='elevated'?'warn':'ok');
+    $('ai-score').textContent=`${ai.score??0} / 100`;
+    $('ai-bar').style.width=`${ai.score??0}%`;
+    badge('ai-state',acls,String(ai.state||'normal').toUpperCase());
+    $('ai-reason').textContent=ai.reason||'normal';
+    $('ai-samples').textContent=`${ai.samples??0} / 30`;
+    rows('clients', d.clients||[], [c=>c.role,c=>c.ip], 'Client identities not published');
+    rows('drops', d.recent_drops||[], [x=>`${x.proto}:${x.dpt}`,x=>x.src], 'Raw dropped-packet sources not published');
+    $('ts').textContent=d.timestamp;
+  }catch(e){$('ts').textContent='Error: '+e.message;}
+}
+load();setInterval(load,5000);
+</script>
+</body>
+</html>

@@ -1,0 +1,75 @@
+#!/system/bin/sh
+set -eu
+B=/data/adb/magisk/busybox
+export PATH=/system/bin:/system/xbin
+[ "${1:-}" = locked ] || exec "$B" flock -n /data/local/a9-watch.lock /system/bin/sh /data/local/a9-watch locked || exit 0
+# Only serve the tested Samsung hotspot subnet. Fail closed on a new gateway.
+while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 5; done
+key=$(cat /data/local/.a9-client)
+notebook=$(cat /data/local/.a9-notebook 2>/dev/null || :)
+{
+ # Monitor all IPv4 addresses so swlan0 may disappear and return with a new index.
+ ip -4 -o monitor address 3>&- |&
+ mon=$!
+ exec 6<&p
+ cleanup(){ if [ -n "$mon" ]; then kill "$mon" 2>/dev/null || :; wait "$mon" 2>/dev/null || :; fi; }
+ trap cleanup EXIT
+ trap 'exit 0' TERM INT HUP PIPE
+ last_fw=""
+ tick=0
+ trace_left=48
+ trace(){
+  [ "$trace_left" -gt 0 ] || return 0
+  read -r trace_time trace_idle </proc/uptime || return 0
+  trace_left=$((trace_left - 1))
+  printf 'A9TIMING %s watch %s\n' "$trace_time" "$*" >&2 || :
+ }
+ . /data/local/a9-fw/watch-health.sh
+ . /data/local/a9-fw/watch-lifecycle.sh
+ status_sync() {
+   if [ -x /data/local/a9-status ]; then
+     /system/bin/sh /data/local/a9-status 2>/dev/null || :
+   fi
+ }
+ while [ ! -e /data/local/a9-disabled ]; do
+ state=off
+ if ip -4 -o addr show swlan0 2>/dev/null | grep -q 'inet 192\.168\.43\.1/24 '; then
+   state=local
+   if [ -r /data/misc/dhcp/dnsmasq.leases ]; then
+     while read -r exp mac ip rest; do
+       [ -n "$mac" ] || continue
+       [ "$mac" = "$key" ] || [ "$mac" = "$notebook" ] || continue
+       case "$exp" in ''|*[!0-9]*) continue;; esac
+       [ "$exp" = 0 ] || [ "$exp" -gt "$(date +%s)" ] || continue
+       if echo "$ip" | grep -Eq '^192\.168\.43\.[0-9]{1,3}$'; then state="$state $ip"; fi
+     done </data/misc/dhcp/dnsmasq.leases
+   fi
+ fi
+ if [ "$state" != "$last_fw" ]; then
+   if [ "$state" = off ]; then
+     lifecycle_off || :
+   else
+     if lifecycle_on "$state"; then status_sync; tick=0; else echo off; fi
+   fi
+   last_fw="$state"
+ elif [ "$state" != off ]; then
+   tick=$((tick + 1))
+   if [ "$tick" -ge 5 ]; then status_sync; tick=0; fi
+ fi
+ fw_periodic
+ # Keep the old liveness heartbeat, but only after a fresh rule check.
+ if [ "$state" != off ] && [ "$fw_verified" = yes ] && [ ! -e "$fw_dir/pending" ] &&
+    ip -4 -o addr show swlan0 2>/dev/null | grep -q 'inet 192\.168\.43\.1/24 '; then
+   printf '%s\n' "$state"
+ fi
+ if [ -z "$mon" ]; then sleep 1; continue; fi
+ if IFS= read -r -t 1 ev <&6 2>/dev/null; then
+   case "$ev" in
+     Deleted*" swlan0 "*"inet 192.168.43.1/24 "*) trace netlink_delete; lifecycle_off || :; last_fw=off ;;
+   esac
+ elif [ "$?" != 142 ] || ! kill -0 "$mon" 2>/dev/null; then
+   cleanup
+   mon=; sleep 1
+ fi
+done
+ } | /data/local/a9-debian /bin/bash /usr/local/sbin/a9-ap 9>&-

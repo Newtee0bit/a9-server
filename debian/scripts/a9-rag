@@ -1,9 +1,9 @@
 #!/bin/bash
-# a9-rag: Lightweight Offline RAG over /home/tee/notes/*.md using a9-ai (Qwen2.5-0.5B).
+# a9-rag: Lightweight Offline RAG over local Markdown/text notes using a9-ai (Qwen2.5-0.5B).
 # Zero extra packages, zero background RAM, inherits a9-ai Thermal Guard (<38C).
 set -euo pipefail
 
-NOTES_DIR="${A9_NOTES_DIR:-/home/tee/notes}"
+NOTES_DIR="${A9_NOTES_DIR:-$HOME/notes}"
 
 if [[ $# -lt 1 ]]; then
   echo "Usage: a9-rag \"<question about your notes>\"" >&2

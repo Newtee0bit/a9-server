@@ -1,0 +1,58 @@
+#!/bin/bash
+set -eu
+mkdir -p /run/sshd
+exec 2> >(/usr/local/sbin/a9-log /var/log/a9-ap-events.log)
+writer=$!
+web= sshd= last=off
+trace_left=48
+trace(){
+ [ "$trace_left" -gt 0 ] || return 0
+ read -r trace_time trace_idle </proc/uptime || return 0
+ trace_left=$((trace_left - 1))
+ printf 'A9TIMING %s ap %s\n' "$trace_time" "$*" >&2 || :
+}
+
+stop(){ if [[ -n $web ]]; then trace "nginx_term_try pid=$web"; kill -TERM "$web" 2>/dev/null || :; wait "$web" || :; web=; fi; }
+close(){
+ if [[ -n $sshd ]]; then trace "sshd_term_try pid=$sshd"; kill -TERM "$sshd" 2>/dev/null || :; fi
+ stop
+ if [[ -n $sshd ]]; then wait "$sshd" || :; sshd=; fi
+}
+trap close EXIT
+sed 's/@IP@/192.168.43.1/g;s/@NET@/192.168.43/g' /etc/a9/sshd-hotspot.in >/run/ap.conf
+/usr/sbin/sshd -t -f /run/ap.conf
+while read -r state; do
+ kill -0 "$writer" 2>/dev/null || exit 1
+ if [[ $state =~ ^event-off\ ([a-f0-9-]{36})$ ]]; then
+   token=${BASH_REMATCH[1]}
+   trace recv_event_off; close; trace close_complete; last=off
+   ack=/var/lib/a9-lifecycle/off-ack
+   if (umask 077; printf '%s\n' "$token" >"$ack.tmp" && mv "$ack.tmp" "$ack"); then
+     trace send_off_ack
+   else
+     echo 'AP off: unable to acknowledge close' >&2
+   fi
+   echo 'AP off: requested' >&2; continue
+ fi
+ if [[ $state == off ]]; then
+   close
+   if [[ $last != off ]]; then echo 'AP off: stopped' >&2; fi
+   last=off; continue
+ fi
+ if [[ -z $sshd ]] || ! kill -0 "$sshd" 2>/dev/null; then
+   /usr/sbin/sshd -D -e -f /run/ap.conf & sshd=$!
+ fi
+ if [[ $state != "$last" || -z $web ]] || ! kill -0 "$web" 2>/dev/null; then
+   rule=''
+   read -ra clients <<<"$state"
+   for client in "${clients[@]}"; do
+     if [[ $client =~ ^192\.168\.43\.([1-9][0-9]{0,2})$ ]] && (( BASH_REMATCH[1] >= 2 && BASH_REMATCH[1] <= 254 )); then
+       rule+="allow $client; "
+     fi
+   done
+   sed "s/@IP@/192.168.43.1/g;s/@CLIENT@/$rule/g" /etc/a9/nginx-hotspot.in >/run/ap-web.conf
+   nginx -t -c /run/ap-web.conf || { stop; continue; }
+   stop; nginx -c /run/ap-web.conf -g 'daemon off;' & web=$!
+ fi
+ last=$state
+done

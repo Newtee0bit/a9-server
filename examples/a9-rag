@@ -1,0 +1,32 @@
+#!/bin/bash
+# a9-rag: Lightweight Offline RAG over /home/tee/notes/*.md using a9-ai (Qwen2.5-0.5B).
+# Zero extra packages, zero background RAM, inherits a9-ai Thermal Guard (<38C).
+set -euo pipefail
+
+NOTES_DIR="${A9_NOTES_DIR:-/home/tee/notes}"
+
+if [[ $# -lt 1 ]]; then
+  echo "Usage: a9-rag \"<question about your notes>\"" >&2
+  exit 2
+fi
+
+query="$*"
+mkdir -p "$NOTES_DIR"
+
+# Extract top matching lines across markdown/text notes using keywords (>=3 chars)
+keywords=$(echo "$query" | tr -cs '[:alnum:]' '\n' | awk 'length($0)>=3' | tr '[:upper:]' '[:lower:]' | sort -u)
+context=""
+if [[ -n "$keywords" ]]; then
+  pattern=$(echo "$keywords" | paste -sd'|' -)
+  context=$(grep -inE "$pattern" "$NOTES_DIR"/*.md "$NOTES_DIR"/*.txt 2>/dev/null | head -n 12 | cut -c1-180 || :)
+fi
+
+if [[ -z "$context" ]]; then
+  echo "[a9-rag] No matching notes found in $NOTES_DIR (falling back to general a9-ai)" >&2
+  exec /usr/local/bin/a9-ai "$query"
+fi
+
+exec /usr/local/bin/a9-ai "Use ONLY these notes to answer briefly:
+$context
+
+Question: $query"

@@ -1,0 +1,40 @@
+#!/bin/bash
+# a9-ai: On-demand offline Tiny LLM wrapper for Galaxy A9 (Qwen2.5-0.5B Q4_K_M).
+# Enforces thermal guard (<38.0C battery), 3-thread cap, nice 15, and exits to free RAM.
+set -euo pipefail
+
+MODEL="/var/lib/a9-ai/qwen2.5-0.5b-q4_k_m.gguf"
+BIN="/usr/local/bin/llama-completion"
+MAX_TEMP_DECI=380
+
+if [[ $# -lt 1 ]]; then
+  echo "Usage: a9-ai \"<question>\"" >&2
+  exit 2
+fi
+
+if [[ -r /sys/class/power_supply/battery/temp ]]; then
+  t=$(cat /sys/class/power_supply/battery/temp)
+  if [[ "$t" =~ ^[0-9]+$ ]] && (( t >= MAX_TEMP_DECI )); then
+    echo "Thermal guard: battery temp is $((t/10)).$((t%10))C (>= 38.0C). Refusing to run LLM." >&2
+    exit 3
+  fi
+fi
+
+prompt="$*"
+formatted="<|im_start|>system
+You are a concise Linux and networking assistant running offline on a Samsung Galaxy A9 ARM64 server. Answer briefly and accurately.<|im_end|>
+<|im_start|>user
+${prompt}<|im_end|>
+<|im_start|>assistant
+"
+
+exec nice -n 15 "$BIN" \
+  -m "$MODEL" \
+  -t 3 \
+  -c 1024 \
+  -n 128 \
+  --temp 0.3 \
+  --no-display-prompt \
+  --simple-io \
+  --single-turn \
+  -p "$formatted" </dev/null 2>/dev/null
